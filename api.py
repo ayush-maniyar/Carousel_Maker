@@ -1,6 +1,9 @@
 import logging
 import os
 from urllib.parse import parse_qs, urlparse
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from fastapi import FastAPI, HTTPException
 import requests

@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import transcript_service as service
 
@@ -134,110 +134,119 @@ class TranscriptServiceTests(unittest.TestCase):
         self.assertEqual(result["content"], "Recovered transcript")
         self.assertEqual(get.call_count, 2)
 
-    @patch.object(service.requests, "post")
-    @patch.object(service, "_cache_headers", return_value={})
-    @patch.object(service, "_table_url", return_value="https://supabase.example/rest/v1/transcripts")
-    @patch.object(service, "_cache_configured", return_value=True)
-    def test_ai_cache_write_requires_confirmed_database_row(
-        self, configured, table_url, headers, post
-    ):
-        response = Mock(status_code=201)
-        response.json.return_value = [{
+    def test_ai_cache_write_requires_confirmed_database_row(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+
+        cursor = Mock()
+        cursor.fetchone.return_value = {
             "video_id": "abcdefghijk",
             "language": "en",
             "transcript_text": "AI transcript persisted in database.",
             "source": "ai_generated",
-        }]
-        post.return_value = response
+        }
+        connection.execute.return_value = cursor
 
-        saved = service.cache_transcript(
-            "abcdefghijk",
-            "en",
-            "AI transcript persisted in database.",
-            "ai_generated",
-            required=True,
-        )
+        with patch.object(service, "get_connection", return_value=connection), \
+             patch.object(service, "_cache_configured", return_value=True):
 
-        self.assertTrue(saved)
-        response.raise_for_status.assert_called_once()
-
-    @patch.object(service, "_cache_get", return_value=None)
-    @patch.object(service.requests, "post")
-    @patch.object(service, "_cache_headers", return_value={})
-    @patch.object(service, "_table_url", return_value="https://supabase.example/rest/v1/transcripts")
-    @patch.object(service, "_cache_configured", return_value=True)
-    def test_ai_cache_write_failure_is_not_reported_as_success(
-        self, configured, table_url, headers, post, cache_get
-    ):
-        response = Mock(status_code=201)
-        response.json.return_value = []
-        post.return_value = response
-
-        with self.assertRaisesRegex(RuntimeError, "could not be confirmed in Supabase"):
-            service.cache_transcript(
+            saved = service.cache_transcript(
                 "abcdefghijk",
                 "en",
-                "AI transcript that was not confirmed.",
+                "AI transcript persisted in database.",
                 "ai_generated",
                 required=True,
             )
 
-    @patch.object(service, "_cache_configured", return_value=False)
-    def test_ai_cache_write_fails_closed_without_supabase(self, configured):
-        with self.assertRaisesRegex(RuntimeError, "Supabase is not configured"):
-            service.cache_transcript(
+        self.assertTrue(saved)
+        connection.execute.assert_called_once()
+
+    def test_ai_cache_write_failure_is_not_reported_as_success(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+        connection.execute.return_value = cursor
+
+        with patch.object(service, "get_connection", return_value=connection), \
+             patch.object(service, "_cache_configured", return_value=True), \
+             patch.object(service, "_cache_get", return_value=None), \
+             patch.object(service.time, "sleep"):
+
+            with self.assertRaisesRegex(RuntimeError, "could not be confirmed in Neon"):
+                service.cache_transcript(
+                    "abcdefghijk",
+                    "en",
+                    "AI transcript that was not confirmed.",
+                    "ai_generated",
+                    required=True,
+                )
+
+        self.assertEqual(connection.execute.call_count, 3)
+
+    def test_ai_cache_write_fails_closed_without_neon(self):
+        with patch.object(service, "_cache_configured", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Neon is not configured"):
+                service.cache_transcript(
+                    "abcdefghijk",
+                    "en",
+                    "AI transcript not persisted.",
+                    "ai_generated",
+                    required=True,
+                )
+
+    def test_ambiguous_cache_write_is_verified_before_retry(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.execute.side_effect = RuntimeError(
+            "Connection lost after database write."
+        )
+
+        saved_row = {
+            "video_id": "abcdefghijk",
+            "language": "en",
+            "transcript_text": "AI transcript persisted in database.",
+            "source": "ai_generated",
+        }
+
+        with patch.object(service, "get_connection", return_value=connection), \
+             patch.object(service, "_cache_configured", return_value=True), \
+             patch.object(service, "_cache_get", return_value=saved_row) as cache_get, \
+             patch.object(service.time, "sleep"):
+
+            saved = service.cache_transcript(
                 "abcdefghijk",
                 "en",
-                "AI transcript not persisted.",
+                "AI transcript persisted in database.",
                 "ai_generated",
                 required=True,
             )
 
-    @patch.object(service.time, "sleep")
-    @patch.object(service, "_cache_get", return_value={
-        "video_id": "abcdefghijk",
-        "language": "en",
-        "transcript_text": "AI transcript persisted in database.",
-        "source": "ai_generated",
-    })
-    @patch.object(service.requests, "post", side_effect=service.requests.Timeout("response timed out"))
-    @patch.object(service, "_cache_headers", return_value={})
-    @patch.object(service, "_table_url", return_value="https://supabase.example/rest/v1/transcripts")
-    @patch.object(service, "_cache_configured", return_value=True)
-    def test_ambiguous_cache_write_is_verified_before_retry(
-        self, configured, table_url, headers, post, cache_get, sleep
-    ):
-        saved = service.cache_transcript(
-            "abcdefghijk",
-            "en",
-            "AI transcript persisted in database.",
-            "ai_generated",
-            required=True,
-        )
-
         self.assertTrue(saved)
-        post.assert_called_once()
+        connection.execute.assert_called_once()
         cache_get.assert_called_once_with("abcdefghijk", "en")
 
-    @patch.object(service.time, "sleep")
-    @patch.object(service, "_cache_get", return_value=None)
-    @patch.object(service.requests, "post", side_effect=service.requests.ConnectionError("db unavailable"))
-    @patch.object(service, "_cache_headers", return_value={})
-    @patch.object(service, "_table_url", return_value="https://supabase.example/rest/v1/transcripts")
-    @patch.object(service, "_cache_configured", return_value=True)
-    def test_repeated_cache_write_failure_fails_closed(
-        self, configured, table_url, headers, post, cache_get, sleep
-    ):
-        with self.assertRaisesRegex(RuntimeError, "could not be confirmed in Supabase"):
-            service.cache_transcript(
-                "abcdefghijk",
-                "en",
-                "Transcript that must be saved.",
-                "ai_generated",
-                required=True,
-            )
+    def test_repeated_cache_write_failure_fails_closed(self):
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.execute.side_effect = RuntimeError("Database unavailable.")
 
-        self.assertEqual(post.call_count, 3)
+        with patch.object(service, "get_connection", return_value=connection), \
+             patch.object(service, "_cache_configured", return_value=True), \
+             patch.object(service, "_cache_get", return_value=None) as cache_get, \
+             patch.object(service.time, "sleep"):
+
+            with self.assertRaisesRegex(RuntimeError, "could not be confirmed in Neon"):
+                service.cache_transcript(
+                    "abcdefghijk",
+                    "en",
+                    "Transcript that must be saved.",
+                    "ai_generated",
+                    required=True,
+                )
+
+        self.assertEqual(connection.execute.call_count, 3)
         self.assertEqual(cache_get.call_count, 3)
 
 

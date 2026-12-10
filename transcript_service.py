@@ -5,15 +5,14 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from database import get_connection
 
 import requests
 
 logger = logging.getLogger(__name__)
 
+
 SUPADATA_BASE_URL = "https://api.supadata.ai/v1"
-SUPABASE_TABLE = "transcripts"
-CONSENT_TABLE = "transcript_consents"
-LOCK_TABLE = "transcript_generation_locks"
 CONSENT_TTL_SECONDS = 600
 GENERATION_LOCK_SECONDS = 600
 WAIT_FOR_CACHE_SECONDS = 150
@@ -39,46 +38,35 @@ def _supadata_headers() -> dict[str, str]:
 
 
 def _cache_configured() -> bool:
-    return bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_SERVICE_ROLE_KEY"))
+    return bool(os.getenv("DATABASE_URL"))
 
 
-def _cache_headers(prefer: str = "return=minimal") -> dict[str, str]:
-    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-    return {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Prefer": prefer,
-    }
-
-
-def _table_url(table: str) -> str:
-    return f"{os.environ['SUPABASE_URL'].rstrip('/')}/rest/v1/{table}"
-
-
-def _cache_get(video_id: str, preferred_language: str | None = None) -> dict[str, Any] | None:
+def _cache_get(
+    video_id: str, preferred_language: str | None = None
+) -> dict[str, Any] | None:
     if not _cache_configured():
         return None
 
-    params: dict[str, str] = {
-        "video_id": f"eq.{video_id}",
-        "select": "video_id,language,transcript_text,source",
-        "order": "created_at.asc",
-        "limit": "1",
-    }
+    query = """
+        SELECT video_id, language, transcript_text, source
+        FROM transcripts
+        WHERE video_id = %s
+    """
+    params: tuple = (video_id,)
+
     if preferred_language:
-        params["language"] = f"eq.{preferred_language}"
+        query += " AND language = %s"
+        params = (video_id, preferred_language)
+
+    query += " ORDER BY created_at ASC LIMIT 1"
 
     try:
-        response = requests.get(
-            _table_url(SUPABASE_TABLE), params=params, headers=_cache_headers(), timeout=10
-        )
-        response.raise_for_status()
-        rows = response.json()
-        return rows[0] if rows else None
+        with get_connection() as conn:
+            return conn.execute(query, params).fetchone()
     except Exception as exc:
-        logger.exception("Transcript cache lookup failed for video ID %s", video_id)
-        # A cache outage must not be mistaken for a cache miss before costly AI generation.
+        logger.exception(
+            "Transcript cache lookup failed for video ID %s", video_id
+        )
         raise CacheUnavailable(
             "The transcript cache is temporarily unavailable. Please retry shortly."
         ) from exc
@@ -101,48 +89,43 @@ def cache_transcript(
     *,
     required: bool = False,
 ) -> bool:
-    """Upsert a transcript and confirm persistence, retrying safely if needed.
+    """Upsert a transcript and confirm persistence, retrying safely if needed."""
 
-    The upsert key is (video_id, language), so repeating the same write is
-    idempotent. After any ambiguous failure, read the row back before retrying.
-    """
     if not _cache_configured():
         if required:
             raise RuntimeError(
-                "Supabase is not configured; refusing to lose an AI-generated transcript."
+                "Neon is not configured; refusing to lose an AI-generated transcript."
             )
         return False
 
-    payload = {
-        "video_id": video_id,
-        "language": language or "und",
-        "transcript_text": transcript_text,
-        "source": source,
-    }
+    language = language or "und"
     last_error: Exception | None = None
 
     for attempt in range(3):
         try:
-            response = requests.post(
-                _table_url(SUPABASE_TABLE),
-                params={"on_conflict": "video_id,language"},
-                headers=_cache_headers("resolution=merge-duplicates,return=representation"),
-                json=payload,
-                timeout=15,
-            )
-            response.raise_for_status()
-            rows = response.json()
-            if isinstance(rows, list) and any(
-                isinstance(row, dict)
-                and row.get("video_id") == video_id
-                and (row.get("language") or "und") == (language or "und")
-                and row.get("transcript_text") == transcript_text
-                for row in rows
-            ):
+            with get_connection() as conn:
+                row = conn.execute(
+                    """
+                    INSERT INTO transcripts (
+                        video_id, language, transcript_text, source
+                    )
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (video_id, language)
+                    DO UPDATE SET
+                        transcript_text = EXCLUDED.transcript_text,
+                        source = EXCLUDED.source
+                    RETURNING video_id, language, transcript_text, source
+                    """,
+                    (video_id, language, transcript_text, source),
+                ).fetchone()
+
+            if row and row["transcript_text"] == transcript_text:
                 return True
+
             last_error = RuntimeError(
-                "Supabase did not return confirmation of the saved transcript."
+                "Neon did not confirm the saved transcript."
             )
+
         except Exception as exc:
             last_error = exc
             logger.warning(
@@ -152,10 +135,10 @@ def cache_transcript(
                 exc_info=True,
             )
 
-        # The write may have succeeded even if its response was lost or malformed.
-        # Read-after-write prevents unnecessary duplicate work and avoids blind retries.
+        # The write may have succeeded even if its response was lost.
+        # Read it back before attempting another write.
         try:
-            saved = _cache_get(video_id, language or "und")
+            saved = _cache_get(video_id, language)
             if saved and saved.get("transcript_text") == transcript_text:
                 return True
         except Exception as exc:
@@ -170,30 +153,44 @@ def cache_transcript(
         if attempt < 2:
             time.sleep(attempt + 1)
 
-    logger.error("Transcript cache persistence could not be confirmed for video ID %s", video_id)
+    logger.error(
+        "Transcript cache persistence could not be confirmed for video ID %s",
+        video_id,
+    )
+
     if required:
         raise RuntimeError(
-            "AI transcription completed, but its transcript could not be confirmed in Supabase. "
+            "AI transcription completed, but its transcript could not be confirmed in Neon. "
             "The result was not marked successful. Please retry after the database issue is resolved."
         ) from last_error
+
     return False
+
 
 def _issue_consent_token(video_id: str) -> str:
     if not _cache_configured():
         raise RuntimeError(
-            "Persistent consent protection is unavailable. Configure the Supabase cache before enabling AI transcription."
+            "Persistent consent protection is unavailable. "
+            "Configure the Neon database before enabling AI transcription."
         )
 
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=CONSENT_TTL_SECONDS)).isoformat()
-    response = requests.post(
-        _table_url(CONSENT_TABLE),
-        headers=_cache_headers(),
-        json={"token_hash": token_hash, "video_id": video_id, "expires_at": expires_at},
-        timeout=10,
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        seconds=CONSENT_TTL_SECONDS
     )
-    response.raise_for_status()
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO transcript_consents (
+                token_hash, video_id, expires_at
+            )
+            VALUES (%s, %s, %s)
+            """,
+            (token_hash, video_id, expires_at),
+        )
+
     return token
 
 
@@ -202,67 +199,84 @@ def _consume_consent_token(video_id: str, token: str) -> None:
         raise ConsentError("Please approve AI transcription again.")
 
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    response = requests.patch(
-        _table_url(CONSENT_TABLE),
-        params={
-            "token_hash": f"eq.{token_hash}",
-            "video_id": f"eq.{video_id}",
-            "consumed_at": "is.null",
-            "expires_at": f"gt.{datetime.now(timezone.utc).isoformat()}",
-            "select": "token_hash",
-        },
-        headers=_cache_headers("return=representation"),
-        json={"consumed_at": datetime.now(timezone.utc).isoformat()},
-        timeout=10,
-    )
-    response.raise_for_status()
-    if not response.json():
-        raise ConsentError("Your consent expired or was already used. Please try again.")
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            UPDATE transcript_consents
+            SET consumed_at = %s
+            WHERE token_hash = %s
+              AND video_id = %s
+              AND consumed_at IS NULL
+              AND expires_at > %s
+            RETURNING token_hash
+            """,
+            (
+                datetime.now(timezone.utc),
+                token_hash,
+                video_id,
+                datetime.now(timezone.utc),
+            ),
+        ).fetchone()
+
+    if not row:
+        raise ConsentError(
+            "Your consent expired or was already used. Please try again."
+        )
 
 
 def _acquire_generation_lock(video_id: str) -> str | None:
     """Acquire a database-backed lease; a unique video_id allows only one owner."""
+
     if not _cache_configured():
-        raise RuntimeError("Supabase is required to coordinate transcript generation.")
+        raise RuntimeError(
+            "Neon is required to coordinate transcript generation."
+        )
 
     now = datetime.now(timezone.utc)
-    # Remove only an expired lease. The unique key arbitrates simultaneous inserts.
-    cleanup = requests.delete(
-        _table_url(LOCK_TABLE),
-        params={
-            "video_id": f"eq.{video_id}",
-            "expires_at": f"lt.{now.isoformat()}",
-        },
-        headers=_cache_headers(),
-        timeout=10,
-    )
-    cleanup.raise_for_status()
-
     owner = secrets.token_urlsafe(24)
-    expires_at = (now + timedelta(seconds=GENERATION_LOCK_SECONDS)).isoformat()
-    response = requests.post(
-        _table_url(LOCK_TABLE),
-        headers=_cache_headers("return=minimal"),
-        json={"video_id": video_id, "owner_token": owner, "expires_at": expires_at},
-        timeout=10,
-    )
-    if response.status_code == 409:
-        return None
-    response.raise_for_status()
-    return owner
+    expires_at = now + timedelta(seconds=GENERATION_LOCK_SECONDS)
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            DELETE FROM transcript_generation_locks
+            WHERE video_id = %s AND expires_at < %s
+            """,
+            (video_id, now),
+        )
+
+        row = conn.execute(
+            """
+            INSERT INTO transcript_generation_locks (
+                video_id, owner_token, expires_at
+            )
+            VALUES (%s, %s, %s)
+            ON CONFLICT (video_id) DO NOTHING
+            RETURNING owner_token
+            """,
+            (video_id, owner, expires_at),
+        ).fetchone()
+
+    return row["owner_token"] if row else None
 
 
 def _release_generation_lock(video_id: str, owner: str) -> None:
     try:
-        response = requests.delete(
-            _table_url(LOCK_TABLE),
-            params={"video_id": f"eq.{video_id}", "owner_token": f"eq.{owner}"},
-            headers=_cache_headers(),
-            timeout=10,
-        )
-        response.raise_for_status()
+        with get_connection() as conn:
+            conn.execute(
+                """
+                DELETE FROM transcript_generation_locks
+                WHERE video_id = %s AND owner_token = %s
+                """,
+                (video_id, owner),
+            )
     except Exception:
-        logger.exception("Could not release transcript generation lock for video ID %s", video_id)
+        logger.exception(
+            "Could not release transcript generation lock for video ID %s",
+            video_id,
+        )
+
 
 
 def _wait_for_cached_transcript(

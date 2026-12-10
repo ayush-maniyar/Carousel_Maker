@@ -4,3 +4,4 @@ crewai
 pillow
 python-dotenv
 requests
+psycopg[binary]==3.3.9
