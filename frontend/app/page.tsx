@@ -6,6 +6,55 @@ const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
 ).replace(/\/$/, "");
 
+const waitForBackend = async () => {
+  const timeoutMs = 120_000;
+  const retryIntervalMs = 5_000;
+  const requestTimeoutMs = 8_000;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    try {
+      const remainingMs = deadline - Date.now();
+      const response = await fetch(`${API_BASE_URL}/health`, {
+        method: "GET",
+        cache: "no-store",
+        signal: AbortSignal.timeout(
+          Math.min(requestTimeoutMs, remainingMs)
+        ),
+      });
+
+      if (response.ok) {
+        return;
+      }
+
+      if (response.status < 500) {
+        throw new Error(
+          `Backend health check failed with status ${response.status}.`
+        );
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith("Backend health check failed")
+      ) {
+        throw error;
+      }
+      // Backend may still be starting or temporarily unreachable.
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs > 0) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(retryIntervalMs, remainingMs))
+      );
+    }
+  }
+
+  throw new Error(
+    "Backend is taking too long to start. Please try again."
+  );
+};
+
 export default function Home() {
   const [videoUrl, setVideoUrl] = useState("");
   const [persona, setPersona] = useState("");
@@ -45,10 +94,16 @@ export default function Home() {
     setLoading(true);
     setError("");
     setResult(null);
-    setProgress(15);
-    setStatusMessage("EXTRACTING_YOUTUBE_TRANSCRIPT...");
+    setProgress(5);
+    setStatusMessage("WAKING_UP_BACKEND...");
 
     try {
+      // Step 0: Wake the Render service and wait until it is ready.
+      await waitForBackend();
+
+      setProgress(15);
+      setStatusMessage("EXTRACTING_YOUTUBE_TRANSCRIPT...");
+
       // Step 1: Fetch the transcript through the backend service
       const tsResponse = await fetch(`${API_BASE_URL}/transcript`, {
         method: "POST",
