@@ -11,7 +11,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 PRIMARY_MODEL = "prime-intellect/intellect-4:free"
-FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+FALLBACK_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 MODEL_CONTEXT_WINDOWS = {
     PRIMARY_MODEL: 1_048_576,
