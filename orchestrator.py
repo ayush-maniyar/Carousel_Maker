@@ -18,8 +18,6 @@ MODEL_CONTEXT_WINDOWS = {
     FALLBACK_MODEL: 1_000_000,
 }
 MODEL_MAX_RETRIES = 3
-MODEL_CONTEXT_WINDOW = 1_000_000
-MODEL_MAX_RETRIES = 3
 
 
 class Slide(BaseModel):
@@ -45,7 +43,6 @@ def _create_llm(model_name: str) -> LLM:
         api_key=api_key,
         base_url=OPENROUTER_BASE_URL,
         context_window_size=MODEL_CONTEXT_WINDOWS[model_name],
-        context_window_size=MODEL_CONTEXT_WINDOW,
     )
 
 
