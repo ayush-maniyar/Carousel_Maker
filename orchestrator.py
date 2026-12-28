@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from typing import List
 
 from crewai import Agent, Task, Crew, Process, LLM
@@ -12,6 +13,8 @@ logger = logging.getLogger(__name__)
 PRIMARY_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 FALLBACK_MODEL = "prime-intellect/intellect-4:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+MODEL_CONTEXT_WINDOW = 1_000_000
+MODEL_MAX_RETRIES = 3
 
 
 class Slide(BaseModel):
@@ -36,6 +39,7 @@ def _create_llm(model_name: str) -> LLM:
         model=f"openrouter/{model_name}",
         api_key=api_key,
         base_url=OPENROUTER_BASE_URL,
+        context_window_size=MODEL_CONTEXT_WINDOW,
     )
 
 
@@ -124,37 +128,82 @@ def _run_carousel_crew(
     return crew.kickoff()
 
 
+def _is_retryable_provider_error(error: Exception) -> bool:
+    """Return True for transient provider errors that may clear after a short wait."""
+    message = str(error).lower()
+    status_code = getattr(error, "status_code", None)
+    response = getattr(error, "response", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+
+    return status_code in {429, 500, 502, 503, 504} or any(
+        marker in message
+        for marker in (
+            "rate_limited",
+            "rate limit",
+            "temporarily unavailable",
+            "provider is overloaded",
+            "upstream_error",
+        )
+    )
+
+
+def _run_with_provider_retries(
+    model_name: str,
+    transcript_text: str,
+    persona: str,
+    slide_count: int,
+    vibe: str,
+):
+    """Retry transient provider failures before moving to the next model."""
+    llm = _create_llm(model_name)
+    for attempt in range(1, MODEL_MAX_RETRIES + 1):
+        try:
+            return _run_carousel_crew(
+                llm, transcript_text, persona, slide_count, vibe
+            )
+        except Exception as error:
+            if not _is_retryable_provider_error(error) or attempt == MODEL_MAX_RETRIES:
+                raise
+
+            delay = min(2 ** (attempt - 1), 4)
+            logger.warning(
+                "Transient provider error from %s (attempt %s/%s): %s. "
+                "Retrying in %s seconds.",
+                model_name,
+                attempt,
+                MODEL_MAX_RETRIES,
+                type(error).__name__,
+                delay,
+            )
+            time.sleep(delay)
+
+
 def generate_carousel_content(
     transcript_text: str,
     persona: str,
     slide_count: int = 5,
     vibe: str = "modern",
 ) -> dict:
-    """Generate carousel content with Nemotron as primary and Intellect-4 as fallback."""
-    try:
-        primary_llm = _create_llm(PRIMARY_MODEL)
-        result = _run_carousel_crew(
-            primary_llm, transcript_text, persona, slide_count, vibe
-        )
-        logger.info("Carousel generation completed using primary model %s", PRIMARY_MODEL)
-    except Exception as primary_error:
-        logger.warning(
-            "Primary model %s failed (%s). Retrying with fallback model %s.",
-            PRIMARY_MODEL,
-            type(primary_error).__name__,
-            FALLBACK_MODEL,
-        )
+    """Generate carousel content with a primary model and a resilient fallback."""
+    model_chain = (PRIMARY_MODEL, FALLBACK_MODEL)
+    failures = []
+
+    for model_name in model_chain:
         try:
-            fallback_llm = _create_llm(FALLBACK_MODEL)
-            result = _run_carousel_crew(
-                fallback_llm, transcript_text, persona, slide_count, vibe
+            result = _run_with_provider_retries(
+                model_name, transcript_text, persona, slide_count, vibe
             )
-            logger.info("Carousel generation completed using fallback model %s", FALLBACK_MODEL)
-        except Exception as fallback_error:
-            raise RuntimeError(
-                f"Carousel generation failed with both primary model "
-                f"'{PRIMARY_MODEL}' and fallback model '{FALLBACK_MODEL}'."
-            ) from fallback_error
+            logger.info("Carousel generation completed using model %s", model_name)
+            break
+        except Exception as error:
+            failures.append(f"{model_name}: {type(error).__name__}: {error}")
+            logger.exception("Model %s failed; moving to the next configured model.", model_name)
+    else:
+        raise RuntimeError(
+            "Carousel generation failed with all configured models. "
+            + " | ".join(failures)
+        )
 
     if hasattr(result, "pydantic") and result.pydantic:
         return result.pydantic.model_dump()
