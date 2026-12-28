@@ -11,8 +11,8 @@ from pydantic import BaseModel, Field
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-PRIMARY_MODEL = "prime-intellect/intellect-4:free"
-FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+PRIMARY_MODEL = "openrouter/free"
+FALLBACK_MODEL = "prime-intellect/intellect-4:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 MODEL_MAX_RETRIES = 3
 _CONTEXT_WINDOW_CACHE: dict[str, int | None] = {}
@@ -35,6 +35,10 @@ def _get_context_window_size(model_name: str) -> int | None:
     """Read the model's current context limit from OpenRouter instead of guessing."""
     if model_name in _CONTEXT_WINDOW_CACHE:
         return _CONTEXT_WINDOW_CACHE[model_name]
+
+    if model_name == "openrouter/free":
+        # The router can select any eligible free model; use a conservative limit.
+        return 8192
 
     try:
         response = requests.get(
