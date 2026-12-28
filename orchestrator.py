@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+import requests
 from typing import List
 
 from crewai import Agent, Task, Crew, Process, LLM
@@ -11,13 +12,10 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 PRIMARY_MODEL = "prime-intellect/intellect-4:free"
-FALLBACK_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-MODEL_CONTEXT_WINDOWS = {
-    PRIMARY_MODEL: 1_048_576,
-    FALLBACK_MODEL: 1_000_000,
-}
 MODEL_MAX_RETRIES = 3
+_CONTEXT_WINDOW_CACHE: dict[str, int | None] = {}
 
 
 class Slide(BaseModel):
@@ -33,17 +31,54 @@ class Carousel(BaseModel):
     slides: List[Slide] = Field(description="Structured carousel slides")
 
 
+def _get_context_window_size(model_name: str) -> int | None:
+    """Read the model's current context limit from OpenRouter instead of guessing."""
+    if model_name in _CONTEXT_WINDOW_CACHE:
+        return _CONTEXT_WINDOW_CACHE[model_name]
+
+    try:
+        response = requests.get(
+            f"{OPENROUTER_BASE_URL}/model/{model_name}",
+            timeout=5,
+        )
+        response.raise_for_status()
+        model_data = response.json().get("data", {})
+        context_window = model_data.get("context_length")
+        if isinstance(context_window, int) and context_window > 0:
+            _CONTEXT_WINDOW_CACHE[model_name] = context_window
+            logger.info(
+                "Loaded context window for %s from OpenRouter metadata: %s tokens",
+                model_name,
+                context_window,
+            )
+            return context_window
+    except (requests.RequestException, ValueError, TypeError) as error:
+        logger.warning(
+            "Could not load context metadata for %s from OpenRouter (%s). "
+            "CrewAI will use its default context estimate.",
+            model_name,
+            type(error).__name__,
+        )
+
+    _CONTEXT_WINDOW_CACHE[model_name] = None
+    return None
+
+
 def _create_llm(model_name: str) -> LLM:
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
         raise RuntimeError("OPENROUTER_API_KEY is not configured.")
 
-    return LLM(
-        model=f"openrouter/{model_name}",
-        api_key=api_key,
-        base_url=OPENROUTER_BASE_URL,
-        context_window_size=MODEL_CONTEXT_WINDOWS[model_name],
-    )
+    llm_options = {
+        "model": f"openrouter/{model_name}",
+        "api_key": api_key,
+        "base_url": OPENROUTER_BASE_URL,
+    }
+    context_window = _get_context_window_size(model_name)
+    if context_window is not None:
+        llm_options["context_window_size"] = context_window
+
+    return LLM(**llm_options)
 
 
 def _run_carousel_crew(
