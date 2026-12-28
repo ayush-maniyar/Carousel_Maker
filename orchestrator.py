@@ -13,6 +13,13 @@ PRIMARY_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 FALLBACK_MODEL = "prime-intellect/intellect-4:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
+# Verified from the OpenRouter model pages. CrewAI uses 85% of this value
+# for its internal context-management threshold.
+MODEL_CONTEXT_WINDOWS = {
+    "nvidia/nemotron-3-ultra-550b-a55b:free": 262_144,
+    "prime-intellect/intellect-4:free": 1_048_576,
+}
+
 
 class Slide(BaseModel):
     slide_number: int = Field(description="Sequential slide number")
@@ -36,6 +43,7 @@ def _create_llm(model_name: str) -> LLM:
         model=f"openrouter/{model_name}",
         api_key=api_key,
         base_url=OPENROUTER_BASE_URL,
+        context_window_size=MODEL_CONTEXT_WINDOWS[model_name],
     )
 
 
