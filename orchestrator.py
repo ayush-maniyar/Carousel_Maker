@@ -73,8 +73,9 @@ def _create_llm(model_name: str) -> LLM:
     if not api_key:
         raise RuntimeError("OPENROUTER_API_KEY is not configured.")
 
+    llm_model = model_name if model_name.startswith("openrouter/") else f"openrouter/{model_name}"
     llm_options = {
-        "model": f"openrouter/{model_name}",
+        "model": llm_model,
         "api_key": api_key,
         "base_url": OPENROUTER_BASE_URL,
     }
