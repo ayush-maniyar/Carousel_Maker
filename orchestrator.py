@@ -16,7 +16,7 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 # Verified from the OpenRouter model pages. CrewAI uses 85% of this value
 # for its internal context-management threshold.
 MODEL_CONTEXT_WINDOWS = {
-    "nvidia/nemotron-3-ultra-550b-a55b:free": 262_144,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": 1_000_000,
     "prime-intellect/intellect-4:free": 1_048_576,
 }
 
