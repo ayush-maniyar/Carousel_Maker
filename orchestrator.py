@@ -10,9 +10,11 @@ from pydantic import BaseModel, Field
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-PRIMARY_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-FALLBACK_MODEL = "prime-intellect/intellect-4:free"
+PRIMARY_MODEL = "prime-intellect/intellect-4:free"
+FALLBACK_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+MODEL_CONTEXT_WINDOW = 1_000_000
+MODEL_MAX_RETRIES = 3
 MODEL_CONTEXT_WINDOW = 1_000_000
 MODEL_MAX_RETRIES = 3
 
@@ -39,6 +41,7 @@ def _create_llm(model_name: str) -> LLM:
         model=f"openrouter/{model_name}",
         api_key=api_key,
         base_url=OPENROUTER_BASE_URL,
+        context_window_size=MODEL_CONTEXT_WINDOW,
         context_window_size=MODEL_CONTEXT_WINDOW,
     )
 
