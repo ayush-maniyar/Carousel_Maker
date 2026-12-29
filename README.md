@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="frontend/public/logo.png" alt="Clip2Carousel logo" width="180" />
+
 # Clip2Carousel
 
 **Turn YouTube videos into polished, AI-generated social media carousels.**
@@ -94,7 +96,7 @@ flowchart TD
 ### Prerequisites
 
 - Python **3.11**
-- Node.js **20 or later** and npm
+- Node.js **20.9 or later** and npm
 - A PostgreSQL database (the hosted project uses Neon)
 - API credentials for Supadata and OpenRouter
 - Git
